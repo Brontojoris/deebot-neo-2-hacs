@@ -20,6 +20,11 @@ This is a community integration. It is not affiliated with, endorsed by, or supp
 - Unsupported endpoints such as `getCleanInfo`, `getChargeState`, `getStats`, and `getTotalStats` are disabled or ignored in the q287s6 capability profile.
 - Sensors that commonly return `None` are not exposed.
 
+## Requirements
+
+- Home Assistant 2026.11 or newer (uses `deebot-client` 18.7.0+ and `probatio`)
+- This integration talks to Ecovacs through `deebot-client` directly; it no longer depends on the internals of Home Assistant's built-in Ecovacs integration.
+
 ## Installation With HACS
 
 1. Install HACS
@@ -31,7 +36,8 @@ This is a community integration. It is not affiliated with, endorsed by, or supp
 7. Go to Settings -> Devices & services -> Add integration
 8. Search for "DEEBOT NEO 2"
 9. Log in with Ecovacs account details
-10. Select the vacuum
+10. If Ecovacs asks to verify Home Assistant, enter the code it emails to your account
+11. Select the vacuum (skipped when the account has only one NEO 2)
 
 ## Supported Devices
 

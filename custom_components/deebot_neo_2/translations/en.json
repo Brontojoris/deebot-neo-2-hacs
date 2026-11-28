@@ -19,16 +19,32 @@
         "data": {
           "device_did": "Vacuum"
         }
+      },
+      "device_verification": {
+        "title": "Verify Home Assistant with Ecovacs",
+        "description": "Ecovacs has emailed a verification code to {username}. Enter it to allow Home Assistant to sign in.",
+        "data": {
+          "verification_code": "Verification code"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to Ecovacs again",
+        "description": "Ecovacs needs you to sign in again as {username}. If it asks for verification, a code will be emailed to you.",
+        "data": {
+          "password": "Password"
+        }
       }
     },
     "error": {
       "cannot_connect": "Cannot connect to Ecovacs. Check your network, account region, and try again.",
       "invalid_auth": "Invalid Ecovacs account details.",
       "no_supported_vacuums": "No supported DEEBOT NEO 2.0 / NEO 2.0 PLUS q287s6 vacuum was found on this account.",
-      "unknown": "Unexpected error. Check Home Assistant logs for details."
+      "unknown": "Unexpected error. Check Home Assistant logs for details.",
+      "invalid_verification_code": "Invalid or expired verification code. Check the email from Ecovacs and try again."
     },
     "abort": {
-      "already_configured": "This vacuum is already configured."
+      "already_configured": "This vacuum is already configured.",
+      "reauth_successful": "Re-authentication was successful."
     }
   }
 }

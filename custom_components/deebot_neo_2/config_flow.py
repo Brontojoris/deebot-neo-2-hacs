@@ -2,86 +2,49 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import asdict
 import logging
 from typing import Any
 
-import voluptuous as vol
-
-from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
-from homeassistant.const import CONF_COUNTRY, CONF_PASSWORD, CONF_USERNAME
-from homeassistant.components.ecovacs.config_flow import (
-    _validate_input as _ecovacs_validate_input,
+from aiohttp import ClientError
+from deebot_client.authentication import Authenticator
+from deebot_client.exceptions import (
+    DeviceVerificationRequiredError,
+    InvalidAuthenticationError,
+    InvalidVerificationCodeError,
 )
-from homeassistant.components.ecovacs.controller import EcovacsController
-from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
+from deebot_client.models import ApiDeviceInfo
+import probatio
+
+from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
+from homeassistant.const import CONF_COUNTRY, CONF_DEVICE_ID, CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from . import _patch_deebot_client
 from .const import (
+    CONF_ACCOUNT_CREDENTIALS,
     CONF_DEVICE_DID,
     CONF_DEVICE_NAME,
     CONF_DEVICE_RESOURCE,
+    CONF_VERIFICATION_CODE,
     DOMAIN,
-    SUPPORTED_DEVICE_CLASS,
 )
+from .controller import create_authenticator, generate_client_device_id, get_supported_api_devices
 
 _LOGGER = logging.getLogger(__name__)
 
-NEO_2_LOGIC_ID = "y30plus_ww_h_y30h5"
+
+class _FlowError(Exception):
+    """Error shown on the current form as errors["base"]."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
-def _device_label(info: dict[str, Any]) -> str:
+def _device_label(info: Mapping[str, Any]) -> str:
     return str(info.get("nick") or info.get("deviceName") or info.get("name") or info["did"])
-
-
-def _device_api_info(device: Any) -> dict[str, Any]:
-    return device.api if hasattr(device, "api") else device
-
-
-def _is_supported_neo_2(info: dict[str, Any]) -> bool:
-    device_name = str(info.get("deviceName") or "")
-    return (
-        info.get("class") == SUPPORTED_DEVICE_CLASS
-        or "NEO 2.0" in device_name
-        or info.get("UILogicId") == NEO_2_LOGIC_ID
-    )
-
-
-async def _find_supported_devices(
-    controller: EcovacsController,
-) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Return q287s6 devices after official auth validation succeeds."""
-    errors: dict[str, str] = {}
-    try:
-        _patch_deebot_client()
-        devices = await controller._api_client.get_devices()  # noqa: SLF001
-    except ConfigEntryNotReady:
-        _LOGGER.debug("Cannot connect to Ecovacs during device discovery", exc_info=True)
-        errors["base"] = "cannot_connect"
-        return [], errors
-    except ConfigEntryError:
-        _LOGGER.debug("Invalid Ecovacs authentication details during discovery", exc_info=True)
-        errors["base"] = "invalid_auth"
-        return [], errors
-    except Exception:  # noqa: BLE001
-        _LOGGER.exception("Unexpected exception during DEEBOT NEO 2 setup")
-        errors["base"] = "unknown"
-        return [], errors
-    finally:
-        await controller.teardown()
-
-    discovered = [_device_api_info(device) for device in devices.mqtt] + devices.not_supported
-    for info in discovered:
-        _LOGGER.debug(
-            "Ecovacs discovery saw device class=%s deviceName=%s",
-            info.get("class"),
-            info.get("deviceName"),
-        )
-
-    supported = [info for info in discovered if _is_supported_neo_2(info)]
-    if not supported:
-        errors["base"] = "no_supported_vacuums"
-    return supported, errors
 
 
 class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -90,8 +53,83 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     def __init__(self) -> None:
-        self._auth_input: dict[str, Any] = {}
-        self._devices: list[dict[str, Any]] = []
+        self._input: dict[str, Any] = {}
+        self._devices: list[ApiDeviceInfo] = []
+        self._authenticator: Authenticator | None = None
+
+    async def _async_teardown_authenticator(self) -> None:
+        """Tear down the authenticator to cancel its token refresh timer."""
+        if self._authenticator is not None:
+            await self._authenticator.teardown()
+            self._authenticator = None
+
+    @callback
+    def async_remove(self) -> None:
+        """Tear down the authenticator when the flow is abandoned."""
+        super().async_remove()
+        if self._authenticator is not None:
+            self.hass.async_create_background_task(
+                self._async_teardown_authenticator(),
+                name="deebot_neo_2_config_flow_authenticator_teardown",
+            )
+
+    async def _async_login(self) -> ConfigFlowResult:
+        """Log in with self._input and continue to the next step."""
+        await self._async_teardown_authenticator()
+        # Keep one client ID per flow, so a verified ID is reused on retry.
+        self._input.setdefault(CONF_DEVICE_ID, generate_client_device_id())
+        self._authenticator = create_authenticator(self.hass, self._input)
+        try:
+            await self._authenticator.authenticate()
+        except DeviceVerificationRequiredError:
+            return await self._async_request_verification_code()
+        except InvalidAuthenticationError:
+            raise _FlowError("invalid_auth")
+        except ClientError:
+            _LOGGER.debug("Cannot connect to Ecovacs", exc_info=True)
+            raise _FlowError("cannot_connect")
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Unexpected exception during Ecovacs login")
+            raise _FlowError("unknown")
+        return await self._async_discover()
+
+    async def _async_request_verification_code(self) -> ConfigFlowResult:
+        assert self._authenticator is not None
+        try:
+            await self._authenticator.request_device_verification_code()
+        except ClientError:
+            _LOGGER.debug("Cannot request Ecovacs verification code", exc_info=True)
+            raise _FlowError("cannot_connect")
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Unexpected exception requesting verification code")
+            raise _FlowError("unknown")
+        return await self.async_step_device_verification()
+
+    async def _async_discover(self) -> ConfigFlowResult:
+        """Find q287s6 vacuums after a successful login."""
+        assert self._authenticator is not None
+        if account := self._authenticator.account_credentials:
+            self._input[CONF_ACCOUNT_CREDENTIALS] = asdict(account)
+
+        if self.source == SOURCE_REAUTH:
+            await self._async_teardown_authenticator()
+            return self.async_update_reload_and_abort(
+                self._get_reauth_entry(), data_updates=self._input
+            )
+
+        try:
+            self._devices = await get_supported_api_devices(self._authenticator)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Unexpected exception during Ecovacs device discovery")
+            raise _FlowError("cannot_connect")
+        finally:
+            await self._async_teardown_authenticator()
+
+        if not self._devices:
+            raise _FlowError("no_supported_vacuums")
+        if len(self._devices) == 1:
+            return await self._async_create_entry(self._devices[0])
+        return await self.async_step_select_device()
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
@@ -100,37 +138,65 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            self._auth_input = {}
-            self._devices = []
-            errors = await _ecovacs_validate_input(self.hass, user_input)
-            if not errors:
-                devices, errors = await _find_supported_devices(
-                    EcovacsController(self.hass, user_input)
-                )
-            if not errors:
-                self._auth_input = user_input
-                self._devices = devices
-                if len(devices) == 1:
-                    return await self._create_entry(devices[0])
-                return await self.async_step_select_device()
+            self._input = {**self._input, **user_input}
+            try:
+                return await self._async_login()
+            except _FlowError as err:
+                errors["base"] = err.code
 
         defaults = dict(user_input or {CONF_COUNTRY: self.hass.config.country})
         if errors:
             defaults.pop(CONF_PASSWORD, None)
-        schema = vol.Schema(
+        schema = probatio.Schema(
             {
-                vol.Required(CONF_USERNAME): selector.TextSelector(
+                probatio.Required(CONF_USERNAME): selector.TextSelector(
                     selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
                 ),
-                vol.Required(CONF_PASSWORD): selector.TextSelector(
+                probatio.Required(probatio.Secret(CONF_PASSWORD)): selector.TextSelector(
                     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
                 ),
-                vol.Required(CONF_COUNTRY): selector.CountrySelector(),
+                probatio.Required(CONF_COUNTRY): selector.CountrySelector(),
             }
         )
         return self.async_show_form(
             step_id="user",
             data_schema=self.add_suggested_values_to_schema(schema, defaults),
+            errors=errors,
+        )
+
+    async def async_step_device_verification(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Verify this client with the code Ecovacs emailed to the account."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None and self._authenticator is not None:
+            try:
+                await self._authenticator.verify_device(user_input[CONF_VERIFICATION_CODE])
+            except InvalidVerificationCodeError:
+                errors["base"] = "invalid_verification_code"
+            except ClientError:
+                _LOGGER.debug("Cannot verify Ecovacs device", exc_info=True)
+                errors["base"] = "cannot_connect"
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Unexpected exception verifying Ecovacs device")
+                errors["base"] = "unknown"
+            else:
+                try:
+                    return await self._async_discover()
+                except _FlowError as err:
+                    errors["base"] = err.code
+
+        return self.async_show_form(
+            step_id="device_verification",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(CONF_VERIFICATION_CODE): selector.TextSelector(
+                        selector.TextSelectorConfig(type=selector.TextSelectorType.TEXT)
+                    )
+                }
+            ),
+            description_placeholders={"username": self._input[CONF_USERNAME]},
             errors=errors,
         )
 
@@ -142,18 +208,19 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
             selected = next(
                 device for device in self._devices if device["did"] == user_input[CONF_DEVICE_DID]
             )
-            return await self._create_entry(selected)
+            return await self._async_create_entry(selected)
 
-        options = {device["did"]: _device_label(device) for device in self._devices}
         return self.async_show_form(
             step_id="select_device",
-            data_schema=vol.Schema(
+            data_schema=probatio.Schema(
                 {
-                    vol.Required(CONF_DEVICE_DID): selector.SelectSelector(
+                    probatio.Required(CONF_DEVICE_DID): selector.SelectSelector(
                         selector.SelectSelectorConfig(
                             options=[
-                                selector.SelectOptionDict(value=value, label=label)
-                                for value, label in options.items()
+                                selector.SelectOptionDict(
+                                    value=device["did"], label=_device_label(device)
+                                )
+                                for device in self._devices
                             ],
                             mode=selector.SelectSelectorMode.DROPDOWN,
                         )
@@ -162,10 +229,44 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
         )
 
-    async def _create_entry(self, device: dict[str, Any]) -> ConfigFlowResult:
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any]
+    ) -> ConfigFlowResult:
+        """Start reauth when Ecovacs rejects the stored login."""
+        self._input = dict(entry_data)
+        return await self.async_step_reauth_confirm()
+
+    async def async_step_reauth_confirm(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Confirm the password and, if needed, verify the client again."""
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            self._input.pop(CONF_ACCOUNT_CREDENTIALS, None)
+            self._input[CONF_PASSWORD] = user_input[CONF_PASSWORD]
+            try:
+                return await self._async_login()
+            except _FlowError as err:
+                errors["base"] = err.code
+
+        return self.async_show_form(
+            step_id="reauth_confirm",
+            data_schema=probatio.Schema(
+                {
+                    probatio.Required(probatio.Secret(CONF_PASSWORD)): selector.TextSelector(
+                        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                    )
+                }
+            ),
+            description_placeholders={"username": self._input[CONF_USERNAME]},
+            errors=errors,
+        )
+
+    async def _async_create_entry(self, device: ApiDeviceInfo) -> ConfigFlowResult:
         await self.async_set_unique_id(device["did"])
         self._abort_if_unique_id_configured()
-        data = dict(self._auth_input)
+        data = dict(self._input)
         data[CONF_DEVICE_DID] = device["did"]
         data[CONF_DEVICE_RESOURCE] = device.get("resource")
         data[CONF_DEVICE_NAME] = _device_label(device)

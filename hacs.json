@@ -4,5 +4,5 @@
   "render_readme": true,
   "domains": ["vacuum", "sensor"],
   "iot_class": "cloud_push",
-  "homeassistant": "2025.1.0"
+  "homeassistant": "2026.11.0"
 }
