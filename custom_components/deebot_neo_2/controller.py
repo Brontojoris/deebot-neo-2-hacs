@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict
 from functools import partial
 import logging
@@ -22,14 +22,24 @@ from deebot_client.models import AccountCredentials, ApiDeviceInfo, DeviceInfo
 from deebot_client.mqtt_client import MqttClient, create_mqtt_config
 from deebot_client.util import md5
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_COUNTRY, CONF_DEVICE_ID, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+)
 from homeassistant.helpers import aiohttp_client
 
 from . import q287s6_profile
-from .const import CONF_ACCOUNT_CREDENTIALS, CONF_DEVICE_DID, SUPPORTED_DEVICE_CLASSES
+from .const import (
+    CONF_ACCOUNT_CREDENTIALS,
+    CONF_DEVICE_DID,
+    CONF_ECOVACS_ENTRY_ID,
+    ECOVACS_DOMAIN,
+    SUPPORTED_DEVICE_CLASSES,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +69,30 @@ def create_authenticator(hass: HomeAssistant, config: Mapping[str, Any]) -> Auth
     )
 
 
+def get_ecovacs_session(
+    hass: HomeAssistant, entry_id: str
+) -> tuple[Authenticator, Callable[[], Awaitable[MqttClient]]]:
+    """Return the login and MQTT client getter of a loaded Ecovacs entry.
+
+    Ecovacs refuses to email device verification codes to new clients
+    (error 0003), so an already verified Ecovacs integration login is reused.
+    This reads private attributes of the core EcovacsController.
+    """
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None or entry.domain != ECOVACS_DOMAIN:
+        raise ConfigEntryError("The Ecovacs integration entry was removed")
+    if entry.state is not ConfigEntryState.LOADED:
+        raise ConfigEntryNotReady("The Ecovacs integration is not loaded")
+    core = entry.runtime_data
+    authenticator = getattr(core, "_authenticator", None)
+    get_mqtt_client = getattr(core, "_get_mqtt_client", None)
+    if not isinstance(authenticator, Authenticator) or get_mqtt_client is None:
+        raise ConfigEntryError(
+            "This Home Assistant version's Ecovacs integration cannot be shared"
+        )
+    return authenticator, get_mqtt_client
+
+
 def is_supported_device(info: ApiDeviceInfo) -> bool:
     """Return True if the API device info is a supported NEO 2 vacuum."""
     return info.get("class") in SUPPORTED_DEVICE_CLASSES
@@ -86,8 +120,15 @@ class Neo2Controller:
         self._entry = entry
         config = entry.data
         self._devices: list[Device] = []
+        self._authenticator: Authenticator | None = None
+        self._get_shared_mqtt_client: Callable[[], Awaitable[MqttClient]] | None = None
+        self._unsubscribe_account_credentials: Callable[[], None] | None = None
+        self._mqtt_client: MqttClient | None = None
+        if CONF_ECOVACS_ENTRY_ID in config:
+            # The Ecovacs entry owns the login and MQTT connection.
+            return
         self._authenticator = create_authenticator(hass, config)
-        self._unsubscribe_account_credentials: Callable[[], None] = (
+        self._unsubscribe_account_credentials = (
             self._authenticator.subscribe_account_credentials(
                 self._async_store_account_credentials
             )
@@ -97,7 +138,6 @@ class Neo2Controller:
             device_id=config[CONF_DEVICE_ID],
             country=config[CONF_COUNTRY],
         )
-        self._mqtt_client: MqttClient | None = None
 
     @property
     def devices(self) -> list[Device]:
@@ -107,28 +147,41 @@ class Neo2Controller:
     async def initialize(self) -> None:
         """Log in, then connect the selected q287s6 vacuum."""
         selected_did = self._entry.data.get(CONF_DEVICE_DID)
+        if ecovacs_entry_id := self._entry.data.get(CONF_ECOVACS_ENTRY_ID):
+            authenticator, self._get_shared_mqtt_client = get_ecovacs_session(
+                self._hass, ecovacs_entry_id
+            )
+        else:
+            assert self._authenticator is not None
+            authenticator = self._authenticator
         try:
             api_devices = [
                 info
-                for info in await get_supported_api_devices(self._authenticator)
+                for info in await get_supported_api_devices(authenticator)
                 if selected_did is None or info["did"] == selected_did
             ]
             if not api_devices:
                 raise ConfigEntryNotReady("No selected q287s6 device found")
 
-            config = await self._hass.async_add_executor_job(self._mqtt_config_fn)
-            mqtt = MqttClient(config, self._authenticator)
-            await mqtt.verify_config()
-            self._mqtt_client = mqtt
+            if self._get_shared_mqtt_client is not None:
+                mqtt = await self._get_shared_mqtt_client()
+            else:
+                config = await self._hass.async_add_executor_job(self._mqtt_config_fn)
+                mqtt = MqttClient(config, authenticator)
+                await mqtt.verify_config()
+                self._mqtt_client = mqtt
 
             static_info = q287s6_profile.get_device_info()
             for info in api_devices:
-                device = Device(DeviceInfo(info, static_info), self._authenticator)
+                device = Device(DeviceInfo(info, static_info), authenticator)
                 await device.initialize(mqtt)
                 self._devices.append(device)
-        except DeviceVerificationRequiredError as ex:
-            raise ConfigEntryAuthFailed("Ecovacs device verification required") from ex
-        except InvalidAuthenticationError as ex:
+        except (DeviceVerificationRequiredError, InvalidAuthenticationError) as ex:
+            if self._get_shared_mqtt_client is not None:
+                # The Ecovacs entry starts its own reauth for a shared login.
+                raise ConfigEntryNotReady(f"Ecovacs login failed: {ex}") from ex
+            if isinstance(ex, DeviceVerificationRequiredError):
+                raise ConfigEntryAuthFailed("Ecovacs device verification required") from ex
             raise ConfigEntryAuthFailed("Invalid Ecovacs authentication") from ex
         except DeebotError as ex:
             raise ConfigEntryNotReady(f"Error setting up Ecovacs: {ex}") from ex
@@ -143,10 +196,12 @@ class Neo2Controller:
         )
 
     async def teardown(self) -> None:
-        """Disconnect devices, MQTT and authenticator."""
-        self._unsubscribe_account_credentials()
+        """Disconnect devices, and MQTT and authenticator unless shared."""
+        if self._unsubscribe_account_credentials is not None:
+            self._unsubscribe_account_credentials()
         for device in self._devices:
             await device.teardown()
         if self._mqtt_client is not None:
             await self._mqtt_client.disconnect()
-        await self._authenticator.teardown()
+        if self._authenticator is not None:
+            await self._authenticator.teardown()

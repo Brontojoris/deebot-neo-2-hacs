@@ -23,7 +23,7 @@ This is a community integration. It is not affiliated with, endorsed by, or supp
 ## Requirements
 
 - Home Assistant 2026.11 or newer (uses `deebot-client` 18.7.0+ and `probatio`)
-- This integration talks to Ecovacs through `deebot-client` directly; it no longer depends on the internals of Home Assistant's built-in Ecovacs integration.
+- This integration talks to Ecovacs through `deebot-client`. It can sign in on its own, or reuse the login of Home Assistant's built-in Ecovacs integration (recommended, see below).
 
 ## Installation With HACS
 
@@ -35,9 +35,11 @@ This is a community integration. It is not affiliated with, endorsed by, or supp
 6. Restart Home Assistant
 7. Go to Settings -> Devices & services -> Add integration
 8. Search for "DEEBOT NEO 2"
-9. Log in with Ecovacs account details
-10. If Ecovacs asks to verify Home Assistant, enter the code it emails to your account
+9. If the built-in Ecovacs integration is set up and working, choose **Use the Ecovacs integration's login**. Otherwise choose **Sign in with email and password**
+10. With email and password, Ecovacs may ask to verify Home Assistant; enter the code it emails to your account
 11. Select the vacuum (skipped when the account has only one NEO 2)
+
+Since November 2026 Ecovacs refuses to send verification codes to new logins (error `0003 Parameter error`, see [home-assistant/core#194725](https://github.com/home-assistant/core/issues/194725)), so the email and password option fails for accounts that need verification. Reusing an Ecovacs integration login that was verified earlier avoids this. DEEBOT NEO 2 then shares that integration's connection and reloads with it.
 
 ## Supported Devices
 

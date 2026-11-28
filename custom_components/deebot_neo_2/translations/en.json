@@ -3,6 +3,21 @@
     "step": {
       "user": {
         "title": "DEEBOT NEO 2",
+        "description": "How should Home Assistant sign in to Ecovacs? Only DEEBOT NEO 2.0 / NEO 2.0 PLUS vacuums (class q287s6) are added.",
+        "menu_options": {
+          "ecovacs_session": "Use the Ecovacs integration's login (recommended)",
+          "credentials": "Sign in with email and password"
+        }
+      },
+      "ecovacs_session": {
+        "title": "Choose Ecovacs login",
+        "description": "Choose the Ecovacs integration entry whose account has your DEEBOT NEO 2.",
+        "data": {
+          "ecovacs_entry_id": "Ecovacs account"
+        }
+      },
+      "credentials": {
+        "title": "DEEBOT NEO 2",
         "description": "Log in with the same Ecovacs email you use in the Ecovacs Home app. This integration only supports DEEBOT NEO 2.0 / NEO 2.0 PLUS devices with class q287s6.",
         "data": {
           "username": "Ecovacs Email",
@@ -41,11 +56,15 @@
       "no_supported_vacuums": "No supported DEEBOT NEO 2.0 / NEO 2.0 PLUS q287s6 vacuum was found on this account.",
       "unknown": "Unexpected error. Check Home Assistant logs for details.",
       "invalid_verification_code": "Invalid or expired verification code. Check the email from Ecovacs and try again.",
-      "verification_email_failed": "Ecovacs asked to verify Home Assistant but refused to send the code. Sign in with the email address of your Ecovacs account (not your Ecovacs ID or phone number)."
+      "verification_email_failed": "Ecovacs asked to verify Home Assistant but refused to send the code (error 0003, an Ecovacs-side problem affecting all new logins). Set up the built-in Ecovacs integration first if it is not already, then add DEEBOT NEO 2 with its login."
     },
     "abort": {
       "already_configured": "This vacuum is already configured.",
-      "reauth_successful": "Re-authentication was successful."
+      "reauth_successful": "Re-authentication was successful.",
+      "ecovacs_not_loaded": "The Ecovacs integration is not loaded. Check that it works, then try again.",
+      "ecovacs_not_shareable": "The Ecovacs integration's login could not be used. Check the Home Assistant logs.",
+      "cannot_connect": "Cannot connect to Ecovacs. Check your network, account region, and try again.",
+      "no_supported_vacuums": "No supported DEEBOT NEO 2.0 / NEO 2.0 PLUS q287s6 vacuum was found on this account."
     }
   }
 }

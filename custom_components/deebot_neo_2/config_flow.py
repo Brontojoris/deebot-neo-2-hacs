@@ -21,6 +21,7 @@ import probatio
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_COUNTRY, CONF_DEVICE_ID, CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
 from .const import (
@@ -28,10 +29,17 @@ from .const import (
     CONF_DEVICE_DID,
     CONF_DEVICE_NAME,
     CONF_DEVICE_RESOURCE,
+    CONF_ECOVACS_ENTRY_ID,
     CONF_VERIFICATION_CODE,
     DOMAIN,
+    ECOVACS_DOMAIN,
 )
-from .controller import create_authenticator, generate_client_device_id, get_supported_api_devices
+from .controller import (
+    create_authenticator,
+    generate_client_device_id,
+    get_ecovacs_session,
+    get_supported_api_devices,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -102,9 +110,8 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
             _LOGGER.debug("Cannot request Ecovacs verification code", exc_info=True)
             raise _FlowError("cannot_connect")
         except AuthenticationError:
-            # Ecovacs answers 0003 "Parameter error" unless the username is
-            # the account's email address; an Ecovacs ID can log in but not
-            # receive a verification email.
+            # Since November 2026 Ecovacs answers 0003 "Parameter error" for
+            # every account (home-assistant/core#194725).
             _LOGGER.warning(
                 "Ecovacs rejected the verification email request", exc_info=True
             )
@@ -133,7 +140,9 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
             raise _FlowError("cannot_connect")
         finally:
             await self._async_teardown_authenticator()
+        return await self._async_choose_device()
 
+    async def _async_choose_device(self) -> ConfigFlowResult:
         if not self._devices:
             raise _FlowError("no_supported_vacuums")
         if len(self._devices) == 1:
@@ -141,6 +150,59 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
         return await self.async_step_select_device()
 
     async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Offer the Ecovacs integration's login when one is loaded."""
+        if self.hass.config_entries.async_loaded_entries(ECOVACS_DOMAIN):
+            return self.async_show_menu(
+                step_id="user", menu_options=["ecovacs_session", "credentials"]
+            )
+        return await self.async_step_credentials()
+
+    async def async_step_ecovacs_session(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Use the login of a loaded Ecovacs integration entry."""
+        entries = self.hass.config_entries.async_loaded_entries(ECOVACS_DOMAIN)
+        if not entries:
+            return self.async_abort(reason="ecovacs_not_loaded")
+        if user_input is None and len(entries) > 1:
+            return self.async_show_form(
+                step_id="ecovacs_session",
+                data_schema=probatio.Schema(
+                    {
+                        probatio.Required(CONF_ECOVACS_ENTRY_ID): selector.SelectSelector(
+                            selector.SelectSelectorConfig(
+                                options=[
+                                    selector.SelectOptionDict(
+                                        value=entry.entry_id, label=entry.title
+                                    )
+                                    for entry in entries
+                                ],
+                                mode=selector.SelectSelectorMode.DROPDOWN,
+                            )
+                        )
+                    }
+                ),
+            )
+
+        entry_id = user_input[CONF_ECOVACS_ENTRY_ID] if user_input else entries[0].entry_id
+        try:
+            authenticator, _ = get_ecovacs_session(self.hass, entry_id)
+            self._devices = await get_supported_api_devices(authenticator)
+        except HomeAssistantError as err:
+            _LOGGER.warning("Cannot use the Ecovacs integration login: %s", err)
+            return self.async_abort(reason="ecovacs_not_shareable")
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Unexpected exception during Ecovacs device discovery")
+            return self.async_abort(reason="cannot_connect")
+        self._input = {CONF_ECOVACS_ENTRY_ID: entry_id}
+        try:
+            return await self._async_choose_device()
+        except _FlowError as err:
+            return self.async_abort(reason=err.code)
+
+    async def async_step_credentials(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle Ecovacs account details."""
@@ -169,7 +231,7 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(
-            step_id="user",
+            step_id="credentials",
             data_schema=self.add_suggested_values_to_schema(schema, defaults),
             errors=errors,
         )

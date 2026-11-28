@@ -1,12 +1,19 @@
 {
   "domain": "deebot_neo_2",
   "name": "DEEBOT NEO 2",
-  "codeowners": ["@tysonjtv"],
+  "codeowners": [
+    "@tysonjtv"
+  ],
   "config_flow": true,
   "dependencies": [],
   "documentation": "https://github.com/tysonjtv/deebot-neo-2-hacs",
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/tysonjtv/deebot-neo-2-hacs/issues",
-  "requirements": ["deebot-client>=18.7.0"],
-  "version": "0.2.0"
+  "requirements": [
+    "deebot-client>=18.7.0"
+  ],
+  "version": "0.3.0",
+  "after_dependencies": [
+    "ecovacs"
+  ]
 }
