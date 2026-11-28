@@ -40,7 +40,8 @@
       "invalid_auth": "Invalid Ecovacs account details.",
       "no_supported_vacuums": "No supported DEEBOT NEO 2.0 / NEO 2.0 PLUS q287s6 vacuum was found on this account.",
       "unknown": "Unexpected error. Check Home Assistant logs for details.",
-      "invalid_verification_code": "Invalid or expired verification code. Check the email from Ecovacs and try again."
+      "invalid_verification_code": "Invalid or expired verification code. Check the email from Ecovacs and try again.",
+      "verification_email_failed": "Ecovacs asked to verify Home Assistant but refused to send the code. Sign in with the email address of your Ecovacs account (not your Ecovacs ID or phone number)."
     },
     "abort": {
       "already_configured": "This vacuum is already configured.",

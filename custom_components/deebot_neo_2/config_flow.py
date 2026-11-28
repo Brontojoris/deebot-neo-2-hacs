@@ -10,6 +10,7 @@ from typing import Any
 from aiohttp import ClientError
 from deebot_client.authentication import Authenticator
 from deebot_client.exceptions import (
+    AuthenticationError,
     DeviceVerificationRequiredError,
     InvalidAuthenticationError,
     InvalidVerificationCodeError,
@@ -100,6 +101,14 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
         except ClientError:
             _LOGGER.debug("Cannot request Ecovacs verification code", exc_info=True)
             raise _FlowError("cannot_connect")
+        except AuthenticationError:
+            # Ecovacs answers 0003 "Parameter error" unless the username is
+            # the account's email address; an Ecovacs ID can log in but not
+            # receive a verification email.
+            _LOGGER.warning(
+                "Ecovacs rejected the verification email request", exc_info=True
+            )
+            raise _FlowError("verification_email_failed")
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Unexpected exception requesting verification code")
             raise _FlowError("unknown")
@@ -138,6 +147,7 @@ class DeebotNeo2ConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            user_input[CONF_USERNAME] = user_input[CONF_USERNAME].strip()
             self._input = {**self._input, **user_input}
             try:
                 return await self._async_login()
